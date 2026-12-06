@@ -575,7 +575,8 @@ kbd {
   border: 1px solid var(--border);
 }
 
-.seg-btn {
+.seg-btn,
+.prec-btn {
   border: none;
   background: transparent;
   color: var(--text-secondary);
@@ -588,10 +589,20 @@ kbd {
   transition: all 0.16s ease;
 }
 
-.seg-btn.active {
+.prec-btn {
+  padding: 0.36rem 0.72rem;
+  font-size: 0.75rem;
+}
+
+.seg-btn.active,
+.prec-btn.active {
   background: var(--bg-elevated);
   color: var(--text-primary);
   box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35), var(--inner-highlight);
+}
+
+.prec-btn.active[data-model="isnet_fp16"] {
+  color: #c7d2fe;
 }
 
 .stage-meta {

@@ -59,12 +59,12 @@
         <div class="hero-copy">
           <div class="hero-eyebrow">
             <span class="spark-dot"></span>
-            Full-Precision ISNet · 100% On-Device
+            Instant On-Device AI · Zero Uploads
           </div>
-          <h1>Precision cutouts, <span class="serif-accent">effortlessly</span> clean.</h1>
+          <h1>Precision cutouts, <span class="serif-accent">effortlessly</span> fast.</h1>
           <p>
-            Automatically powered by full-precision neural segmentation in your browser.
-            Crisp hair &amp; edge detail, instant studio backdrops, zero server uploads.
+            Automatically powered by multi-threaded neural segmentation in your browser.
+            Crisp hair &amp; edge detail in seconds, zero server uploads.
           </p>
         </div>
 
@@ -100,8 +100,8 @@
           <div class="trust-item">
             <span class="trust-icon">✦</span>
             <div>
-              <strong>Full-Precision Neural Matting</strong>
-              <span>Unquantized ISNet model loads automatically</span>
+              <strong>Instant Local AI</strong>
+              <span>Lightweight engine warms up automatically</span>
             </div>
           </div>
           <div class="trust-item">
@@ -138,14 +138,15 @@
             </div>
 
             <div class="stage-toggles">
+              <div class="segmented-control precision-control" role="tablist" aria-label="AI Speed vs Precision">
+                <button class="prec-btn active" data-model="isnet_quint8" type="button" title="Fastest processing (~1-3s)">Fast</button>
+                <button class="prec-btn" data-model="isnet_fp16" type="button" title="Extra precision for complex hair &amp; fur">HD</button>
+              </div>
               <div class="stage-bg-switch" title="Canvas preview backdrop">
                 <button class="stage-dot active" data-stage-bg="checker-dark" aria-label="Dark transparency grid" type="button"></button>
                 <button class="stage-dot" data-stage-bg="checker-light" aria-label="Light transparency grid" type="button"></button>
                 <button class="stage-dot" data-stage-bg="matte" aria-label="Solid matte stage" type="button"></button>
               </div>
-              <button id="btnReprocess" class="btn btn-glass btn-sm" type="button" title="Re-run high-precision AI cutout">
-                Re-run AI
-              </button>
             </div>
           </div>
 

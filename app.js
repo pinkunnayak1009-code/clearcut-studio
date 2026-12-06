@@ -4,12 +4,14 @@ import { createSampleImageBlob } from "./sample.js";
 const BG_REMOVAL_ESM = "https://esm.sh/@imgly/background-removal@1.7.0";
 const MODEL_PUBLIC_PATH =
   "https://staticimgly.com/@imgly/background-removal-data/1.7.0/dist/";
-const HIGH_PRECISION_MODEL = "isnet";
+const FAST_MODEL = "isnet_quint8";
+const HD_MODEL = "isnet_fp16";
+const INFERENCE_MAX_DIM = 1024;
 const MAX_HISTORY = 6;
 
 let bgLibPromise = null;
-let warmupPromise = null;
-let warmupReady = false;
+const warmupPromises = new Map();
+const readyModels = new Set();
 let activeProgressListener = null;
 
 function getBgLib() {
@@ -20,7 +22,8 @@ function getBgLib() {
 }
 
 const state = {
-  device: "cpu", // auto-promoted to gpu if supported and verified
+  model: FAST_MODEL,
+  device: "cpu",
   viewMode: "compare", // compare | result | original
   splitRatio: 0.5,
   stageBackdrop: "checker-dark",
@@ -35,7 +38,7 @@ const state = {
   isProcessing: false,
 
   // Studio compositor options
-  bgType: "transparent", // transparent | solid | gradient | image
+  bgType: "transparent",
   bgColor: "#ffffff",
   bgGradient: "linear-gradient(135deg, #6366f1 0%, #a855f7 50%, #ec4899 100%)",
   bgImage: null,
@@ -84,7 +87,7 @@ const els = {
   exportDimensions: document.getElementById("exportDimensions"),
   processTime: document.getElementById("processTime"),
   stageDots: document.querySelectorAll(".stage-dot"),
-  btnReprocess: document.getElementById("btnReprocess"),
+  precisionButtons: document.querySelectorAll(".prec-btn"),
 
   historyStrip: document.getElementById("historyStrip"),
   historyList: document.getElementById("historyList"),
@@ -134,17 +137,72 @@ function showToast(message, type = "info", durationMs = 3600) {
 }
 
 /**
- * Shared config builder so preload() and removeBackground() produce the exact
+ * Registers the lightweight COOP/COEP Service Worker on static hosts (GitHub Pages)
+ * so SharedArrayBuffer unlocks multi-threaded WASM SIMD across all CPU cores.
+ */
+async function ensureCrossOriginIsolation() {
+  if (
+    window.crossOriginIsolated ||
+    !window.isSecureContext ||
+    !("serviceWorker" in navigator) ||
+    !window.location.protocol.startsWith("http")
+  ) {
+    return false;
+  }
+
+  if (sessionStorage.getItem("coi-reloaded") === "1") {
+    return false;
+  }
+
+  try {
+    const reg = await navigator.serviceWorker.register("./coi-sw.js");
+    if (reg.active && !navigator.serviceWorker.controller) {
+      sessionStorage.setItem("coi-reloaded", "1");
+      window.location.reload();
+      return true;
+    }
+
+    const waitReady = new Promise((resolve) => {
+      const sw = reg.installing || reg.waiting;
+      if (!sw) {
+        resolve(false);
+        return;
+      }
+      sw.addEventListener("statechange", () => {
+        if (sw.state === "activated") {
+          resolve(true);
+        }
+      });
+    });
+
+    const activated = await Promise.race([
+      waitReady,
+      new Promise((r) => setTimeout(() => r(false), 600)),
+    ]);
+
+    if (activated && !window.crossOriginIsolated) {
+      sessionStorage.setItem("coi-reloaded", "1");
+      window.location.reload();
+      return true;
+    }
+  } catch {
+    // Graceful no-op when SW cannot register (e.g., sandboxed iframe previews)
+  }
+  return false;
+}
+
+/**
+ * Shared config builder so preload() and segmentForeground() produce the exact
  * same JSON.stringify cache key inside @imgly/background-removal.
  */
-function buildModelConfig(device, onProgress) {
+function buildModelConfig(model, device, onProgress) {
   return {
     publicPath: MODEL_PUBLIC_PATH,
-    model: HIGH_PRECISION_MODEL,
+    model,
     device,
     rescale: true,
     output: {
-      format: "image/png",
+      format: "image/x-rgba8",
       quality: 1,
     },
     progress: (key, current, total) => {
@@ -161,46 +219,45 @@ function updateEnginePill(status, text, pctText = "") {
   els.engineStatusPct.textContent = pctText;
 }
 
-/**
- * Automatically downloads & caches the full-precision ISNet model in the background
- * on page load so users never have to click a preload button.
- */
-function startAutoWarmup() {
-  if (warmupPromise) return warmupPromise;
+function getThreadLabel() {
+  if (window.crossOriginIsolated) {
+    const cores = navigator.hardwareConcurrency || 4;
+    return `${cores}× SIMD`;
+  }
+  return "WASM";
+}
 
-  const preferredDevice = "gpu" in navigator ? "gpu" : "cpu";
-  state.device = preferredDevice;
-  updateEnginePill("loading", "Loading High-Precision AI…", "0%");
+/**
+ * Automatically downloads & caches the lightweight Fast model on page load
+ * so inference starts immediately when the user drops an image.
+ */
+function startAutoWarmup(model = FAST_MODEL) {
+  if (readyModels.has(model)) return Promise.resolve();
+  if (warmupPromises.has(model)) return warmupPromises.get(model);
+
+  const label = model === HD_MODEL ? "HD" : "Fast";
+  updateEnginePill("loading", `Warming ${label} AI…`, "0%");
 
   const handleWarmupProgress = (key, current, total) => {
     if (key.startsWith("fetch:") && total > 0) {
       const pct = Math.min(99, Math.round((current / total) * 100));
-      updateEnginePill("loading", "Loading High-Precision AI…", `${pct}%`);
+      updateEnginePill("loading", `Warming ${label} AI…`, `${pct}%`);
     }
   };
 
-  warmupPromise = (async () => {
+  const promise = (async () => {
     const { preload } = await getBgLib();
-    try {
-      await preload(buildModelConfig(state.device, handleWarmupProgress));
-    } catch (err) {
-      if (state.device === "gpu") {
-        state.device = "cpu";
-        await preload(buildModelConfig("cpu", handleWarmupProgress));
-      } else {
-        throw err;
-      }
-    }
-    warmupReady = true;
-    const accelLabel = state.device === "gpu" ? "WebGPU" : "WASM";
-    updateEnginePill("ready", `High-Precision AI Ready`, accelLabel);
+    await preload(buildModelConfig(model, state.device, handleWarmupProgress));
+    readyModels.add(model);
+    updateEnginePill("ready", "AI Engine Ready", getThreadLabel());
   })().catch((err) => {
     console.warn("Background model warmup paused:", err);
-    warmupPromise = null;
-    updateEnginePill("error", "AI downloads on first image", "");
+    warmupPromises.delete(model);
+    updateEnginePill("error", "AI loads on first image", "");
   });
 
-  return warmupPromise;
+  warmupPromises.set(model, promise);
+  return promise;
 }
 
 function setViewMode(mode) {
@@ -209,6 +266,13 @@ function setViewMode(mode) {
     btn.classList.toggle("active", btn.dataset.view === mode);
   });
   updateCompareVisuals();
+}
+
+function setPrecisionButtons(model) {
+  state.model = model;
+  els.precisionButtons.forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.model === model);
+  });
 }
 
 function updateCompareVisuals() {
@@ -230,25 +294,27 @@ function updateCompareVisuals() {
 }
 
 function updateStageProgress(key, current, total) {
-  let pct = 15;
-  let title = "Running High-Precision AI…";
-  let detail = "Analyzing full-resolution subject boundaries.";
+  let pct = 18;
+  let title = "Removing background…";
+  let detail =
+    state.model === HD_MODEL
+      ? "Running HD neural matting pass."
+      : "Running instant multi-threaded AI.";
 
   if (key.startsWith("fetch:")) {
     const assetName = key.replace("fetch:", "").split("/").pop();
-    pct = total > 0 ? Math.min(92, Math.round((current / total) * 100)) : 28;
-    title = "Caching High-Precision Model…";
-    detail = `Automatically downloading ${assetName} (${pct}%)`;
+    pct = total > 0 ? Math.min(88, Math.round((current / total) * 100)) : 32;
+    title = "Caching AI model (one-time)…";
+    detail = `Downloading ${assetName} (${pct}%)`;
   } else if (key === "compute:decode") {
-    pct = 30;
-    title = "Decoding full-resolution image…";
+    pct = 35;
+    title = "Preparing image…";
   } else if (key === "compute:inference") {
-    pct = 62;
-    title = "High-precision segmentation…";
-    detail = `ISNet full-precision neural pass (${state.device.toUpperCase()})`;
+    pct = 66;
+    title = state.model === HD_MODEL ? "Running HD segmentation…" : "Segmenting subject…";
   } else if (key === "compute:mask") {
-    pct = 86;
-    title = "Refining sub-pixel alpha mask…";
+    pct = 88;
+    title = "Applying full-resolution mask…";
   } else if (key === "compute:encode") {
     pct = 97;
     title = "Finalizing studio cutout…";
@@ -265,7 +331,9 @@ function setProcessingUI(active) {
   els.processingOverlay.classList.toggle("hidden", !active);
   els.btnDownload.disabled = active || !state.foregroundBitmap;
   els.btnCopy.disabled = active || !state.foregroundBitmap;
-  els.btnReprocess.disabled = active || !state.originalFile;
+  els.precisionButtons.forEach((b) => {
+    b.disabled = active || !state.originalFile;
+  });
 }
 
 let rafRenderId = 0;
@@ -295,30 +363,87 @@ function refreshComposite() {
   els.exportDimensions.textContent = `${dims.width} × ${dims.height}`;
 }
 
-async function runSegmentation(fileOrBlob) {
+function parseRgbaDimensions(mimeType, fallbackW, fallbackH) {
+  const wMatch = /width\s*=\s*(\d+)/i.exec(mimeType || "");
+  const hMatch = /height\s*=\s*(\d+)/i.exec(mimeType || "");
+  return {
+    width: wMatch ? parseInt(wMatch[1], 10) : fallbackW,
+    height: hMatch ? parseInt(hMatch[1], 10) : fallbackH,
+  };
+}
+
+/**
+ * Fast zero-PNG-overhead segmentation pipeline:
+ * 1. Hardware-scales oversized images to <=1024px on GPU Canvas.
+ * 2. Passes raw RGBA bytes directly to segmentForeground (skips JS resize & PNG encode).
+ * 3. Composites the returned alpha mask back onto the full native resolution photo.
+ */
+async function runFastSegmentation(fileOrBlob, model) {
   activeProgressListener = updateStageProgress;
+  let originalBitmap = null;
+
   try {
-    if (!warmupReady && warmupPromise) {
-      await warmupPromise;
+    if (!readyModels.has(model) && warmupPromises.has(model)) {
+      await warmupPromises.get(model);
     }
-    const { removeBackground } = await getBgLib();
-    try {
-      return await removeBackground(
-        fileOrBlob,
-        buildModelConfig(state.device, updateStageProgress)
-      );
-    } catch (err) {
-      if (state.device === "gpu") {
-        state.device = "cpu";
-        updateEnginePill("ready", "High-Precision AI Ready", "WASM");
-        return await removeBackground(
-          fileOrBlob,
-          buildModelConfig("cpu", updateStageProgress)
-        );
-      }
-      throw err;
-    }
+
+    const { segmentForeground } = await getBgLib();
+    originalBitmap = await createImageBitmap(fileOrBlob);
+    const origW = originalBitmap.width;
+    const origH = originalBitmap.height;
+
+    const scale = Math.min(1, INFERENCE_MAX_DIM / Math.max(origW, origH));
+    const workW = Math.max(1, Math.round(origW * scale));
+    const workH = Math.max(1, Math.round(origH * scale));
+
+    const workCanvas = document.createElement("canvas");
+    workCanvas.width = workW;
+    workCanvas.height = workH;
+    const workCtx = workCanvas.getContext("2d", { willReadFrequently: true });
+    workCtx.imageSmoothingEnabled = true;
+    workCtx.imageSmoothingQuality = "high";
+    workCtx.drawImage(originalBitmap, 0, 0, workW, workH);
+
+    const workData = workCtx.getImageData(0, 0, workW, workH);
+    const rawInputBlob = new Blob([workData.data.buffer], {
+      type: `image/x-rgba8;width=${workW};height=${workH}`,
+    });
+
+    const maskBlob = await segmentForeground(
+      rawInputBlob,
+      buildModelConfig(model, state.device, updateStageProgress)
+    );
+    readyModels.add(model);
+    updateEnginePill("ready", "AI Engine Ready", getThreadLabel());
+
+    const { width: maskW, height: maskH } = parseRgbaDimensions(
+      maskBlob.type,
+      workW,
+      workH
+    );
+    const maskBytes = new Uint8ClampedArray(await maskBlob.arrayBuffer());
+    const maskImageData = new ImageData(maskBytes, maskW, maskH);
+
+    const maskCanvas = document.createElement("canvas");
+    maskCanvas.width = maskW;
+    maskCanvas.height = maskH;
+    maskCanvas.getContext("2d").putImageData(maskImageData, 0, 0);
+
+    // Apply mask onto full native resolution image via GPU Canvas
+    const fgCanvas = document.createElement("canvas");
+    fgCanvas.width = origW;
+    fgCanvas.height = origH;
+    const fgCtx = fgCanvas.getContext("2d");
+    fgCtx.drawImage(originalBitmap, 0, 0, origW, origH);
+    fgCtx.globalCompositeOperation = "destination-in";
+    fgCtx.imageSmoothingEnabled = true;
+    fgCtx.imageSmoothingQuality = "high";
+    fgCtx.drawImage(maskCanvas, 0, 0, origW, origH);
+    fgCtx.globalCompositeOperation = "source-over";
+
+    return await createImageBitmap(fgCanvas);
   } finally {
+    if (originalBitmap?.close) originalBitmap.close();
     activeProgressListener = null;
   }
 }
@@ -363,12 +488,11 @@ async function handleImageInput(fileOrBlob, fileName = "image") {
   img.src = originalUrl;
 
   setProcessingUI(true);
-  updateStageProgress(warmupReady ? "compute:decode" : "fetch:init", 0, 0);
+  updateStageProgress(readyModels.has(state.model) ? "compute:decode" : "fetch:init", 0, 0);
 
   const startedAt = performance.now();
   try {
-    const resultBlob = await runSegmentation(fileOrBlob);
-    const foregroundBitmap = await createImageBitmap(resultBlob);
+    const foregroundBitmap = await runFastSegmentation(fileOrBlob, state.model);
     const trimBounds = computeTrimBounds(foregroundBitmap);
     const elapsedSec = ((performance.now() - startedAt) / 1000).toFixed(1);
 
@@ -392,7 +516,7 @@ async function handleImageInput(fileOrBlob, fileName = "image") {
 
     setViewMode(state.autoTrim ? "result" : "compare");
     refreshComposite();
-    showToast(`High-precision cutout complete in ${elapsedSec}s`, "success");
+    showToast(`Cutout ready in ${elapsedSec}s`, "success");
   } catch (err) {
     console.error("Background removal failed:", err);
     showToast(`Processing failed: ${err?.message || "Unknown error"}`, "error", 5000);
@@ -532,10 +656,16 @@ document.addEventListener("paste", (e) => {
   }
 });
 
-els.btnReprocess.addEventListener("click", () => {
-  if (state.originalFile) {
-    handleImageInput(state.originalFile, state.fileName);
-  }
+// Fast / HD Precision toggle in Editor Toolbar
+els.precisionButtons.forEach((btn) => {
+  btn.addEventListener("click", () => {
+    const nextModel = btn.dataset.model;
+    if (!nextModel || nextModel === state.model || state.isProcessing) return;
+    setPrecisionButtons(nextModel);
+    if (state.originalFile) {
+      handleImageInput(state.originalFile, state.fileName);
+    }
+  });
 });
 
 // View modes & stage backdrop switch
@@ -753,5 +883,10 @@ els.btnCopy.addEventListener("click", async () => {
   }
 });
 
-// Automatically start downloading & warming up the high-precision model on page load
-startAutoWarmup();
+// Boot: enable multi-threaded WASM SIMD via Service Worker, then warm up Fast AI immediately
+(async function boot() {
+  const reloading = await ensureCrossOriginIsolation();
+  if (!reloading) {
+    startAutoWarmup(FAST_MODEL);
+  }
+})();
