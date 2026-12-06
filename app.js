@@ -4,12 +4,15 @@ import { createSampleImageBlob } from "./sample.js";
 const BG_REMOVAL_ESM = "https://esm.sh/@imgly/background-removal@1.7.0";
 const MODEL_PUBLIC_PATH =
   "https://staticimgly.com/@imgly/background-removal-data/1.7.0/dist/";
-
+const HIGH_PRECISION_MODEL = "isnet";
 const MAX_HISTORY = 6;
 
 let bgLibPromise = null;
+let warmupPromise = null;
+let warmupReady = false;
+let activeProgressListener = null;
 
-async function getBgLib() {
+function getBgLib() {
   if (!bgLibPromise) {
     bgLibPromise = import(BG_REMOVAL_ESM);
   }
@@ -17,13 +20,12 @@ async function getBgLib() {
 }
 
 const state = {
-  model: "isnet_fp16",
-  device: "cpu",
+  device: "cpu", // auto-promoted to gpu if supported and verified
   viewMode: "compare", // compare | result | original
   splitRatio: 0.5,
-  checkerVisible: true,
+  stageBackdrop: "checker-dark",
 
-  // Active item
+  // Active image state
   activeItemId: null,
   fileName: "image",
   originalFile: null,
@@ -38,13 +40,14 @@ const state = {
   bgGradient: "linear-gradient(135deg, #6366f1 0%, #a855f7 50%, #ec4899 100%)",
   bgImage: null,
   bgFit: "cover",
+  dehaloStrength: 25,
   featherPx: 0,
   shadowStrength: 0,
   autoTrim: false,
 
   // Export options
   format: "image/png",
-  quality: 0.92,
+  quality: 0.94,
 
   // Session history
   history: [],
@@ -59,12 +62,10 @@ const els = {
   btnBrowse: document.getElementById("btnBrowse"),
   btnTrySample: document.getElementById("btnTrySample"),
   btnNewImage: document.getElementById("btnNewImage"),
-  btnPreload: document.getElementById("btnPreload"),
 
-  modelSelect: document.getElementById("modelSelect"),
-  deviceSelect: document.getElementById("deviceSelect"),
-  editorModelSelect: document.getElementById("editorModelSelect"),
-  editorDeviceSelect: document.getElementById("editorDeviceSelect"),
+  enginePill: document.getElementById("enginePill"),
+  engineStatusText: document.getElementById("engineStatusText"),
+  engineStatusPct: document.getElementById("engineStatusPct"),
 
   stageViewport: document.getElementById("stageViewport"),
   compareContainer: document.getElementById("compareContainer"),
@@ -82,7 +83,7 @@ const els = {
   imageDimensions: document.getElementById("imageDimensions"),
   exportDimensions: document.getElementById("exportDimensions"),
   processTime: document.getElementById("processTime"),
-  btnChecker: document.getElementById("btnChecker"),
+  stageDots: document.querySelectorAll(".stage-dot"),
   btnReprocess: document.getElementById("btnReprocess"),
 
   historyStrip: document.getElementById("historyStrip"),
@@ -104,6 +105,8 @@ const els = {
   bgImageFitRow: document.getElementById("bgImageFitRow"),
   bgFitSelect: document.getElementById("bgFitSelect"),
 
+  dehaloRange: document.getElementById("dehaloRange"),
+  dehaloVal: document.getElementById("dehaloVal"),
   featherRange: document.getElementById("featherRange"),
   featherVal: document.getElementById("featherVal"),
   shadowRange: document.getElementById("shadowRange"),
@@ -111,7 +114,7 @@ const els = {
   autoTrimToggle: document.getElementById("autoTrimToggle"),
   btnResetRefinements: document.getElementById("btnResetRefinements"),
 
-  formatSelect: document.getElementById("formatSelect"),
+  formatPills: document.querySelectorAll(".format-pill"),
   qualityRow: document.getElementById("qualityRow"),
   qualityRange: document.getElementById("qualityRange"),
   qualityVal: document.getElementById("qualityVal"),
@@ -122,31 +125,82 @@ const els = {
   toastRegion: document.getElementById("toastRegion"),
 };
 
-// Toast notifications (never use alert/confirm/prompt)
 function showToast(message, type = "info", durationMs = 3600) {
   const toast = document.createElement("div");
   toast.className = `toast ${type}`;
   toast.textContent = message;
   els.toastRegion.appendChild(toast);
-  setTimeout(() => {
-    toast.remove();
-  }, durationMs);
+  setTimeout(() => toast.remove(), durationMs);
 }
 
-function setModel(val) {
-  state.model = val;
-  els.modelSelect.value = val;
-  els.editorModelSelect.value = val;
+/**
+ * Shared config builder so preload() and removeBackground() produce the exact
+ * same JSON.stringify cache key inside @imgly/background-removal.
+ */
+function buildModelConfig(device, onProgress) {
+  return {
+    publicPath: MODEL_PUBLIC_PATH,
+    model: HIGH_PRECISION_MODEL,
+    device,
+    rescale: true,
+    output: {
+      format: "image/png",
+      quality: 1,
+    },
+    progress: (key, current, total) => {
+      if (onProgress) onProgress(key, current, total);
+      if (activeProgressListener) activeProgressListener(key, current, total);
+    },
+  };
 }
 
-function setDevice(val) {
-  if (val === "gpu" && !("gpu" in navigator)) {
-    showToast("WebGPU is not supported in this browser; using CPU (WASM).", "info");
-    val = "cpu";
-  }
-  state.device = val;
-  els.deviceSelect.value = val;
-  els.editorDeviceSelect.value = val;
+function updateEnginePill(status, text, pctText = "") {
+  els.enginePill.classList.remove("loading", "ready", "error");
+  els.enginePill.classList.add(status);
+  els.engineStatusText.textContent = text;
+  els.engineStatusPct.textContent = pctText;
+}
+
+/**
+ * Automatically downloads & caches the full-precision ISNet model in the background
+ * on page load so users never have to click a preload button.
+ */
+function startAutoWarmup() {
+  if (warmupPromise) return warmupPromise;
+
+  const preferredDevice = "gpu" in navigator ? "gpu" : "cpu";
+  state.device = preferredDevice;
+  updateEnginePill("loading", "Loading High-Precision AI…", "0%");
+
+  const handleWarmupProgress = (key, current, total) => {
+    if (key.startsWith("fetch:") && total > 0) {
+      const pct = Math.min(99, Math.round((current / total) * 100));
+      updateEnginePill("loading", "Loading High-Precision AI…", `${pct}%`);
+    }
+  };
+
+  warmupPromise = (async () => {
+    const { preload } = await getBgLib();
+    try {
+      await preload(buildModelConfig(state.device, handleWarmupProgress));
+    } catch (err) {
+      if (state.device === "gpu") {
+        state.device = "cpu";
+        await preload(buildModelConfig("cpu", handleWarmupProgress));
+      } else {
+        throw err;
+      }
+    }
+    warmupReady = true;
+    const accelLabel = state.device === "gpu" ? "WebGPU" : "WASM";
+    updateEnginePill("ready", `High-Precision AI Ready`, accelLabel);
+  })().catch((err) => {
+    console.warn("Background model warmup paused:", err);
+    warmupPromise = null;
+    updateEnginePill("error", "AI downloads on first image", "");
+  });
+
+  return warmupPromise;
 }
 
 function setViewMode(mode) {
@@ -175,29 +229,29 @@ function updateCompareVisuals() {
   }
 }
 
-function updateProgress(key, current, total) {
+function updateStageProgress(key, current, total) {
   let pct = 15;
-  let title = "Processing image…";
-  let detail = "Running neural segmentation locally in your browser.";
+  let title = "Running High-Precision AI…";
+  let detail = "Analyzing full-resolution subject boundaries.";
 
   if (key.startsWith("fetch:")) {
-    const assetName = key.replace("fetch:", "");
-    pct = total > 0 ? Math.min(95, Math.round((current / total) * 100)) : 35;
-    title = "Downloading AI model…";
-    detail = `Caching ${assetName.split("/").pop()} (${pct}%)`;
+    const assetName = key.replace("fetch:", "").split("/").pop();
+    pct = total > 0 ? Math.min(92, Math.round((current / total) * 100)) : 28;
+    title = "Caching High-Precision Model…";
+    detail = `Automatically downloading ${assetName} (${pct}%)`;
   } else if (key === "compute:decode") {
-    pct = 25;
-    title = "Decoding image…";
+    pct = 30;
+    title = "Decoding full-resolution image…";
   } else if (key === "compute:inference") {
-    pct = 55;
-    title = "Detecting subject…";
-    detail = `Running ${state.model} on ${state.device.toUpperCase()}`;
+    pct = 62;
+    title = "High-precision segmentation…";
+    detail = `ISNet full-precision neural pass (${state.device.toUpperCase()})`;
   } else if (key === "compute:mask") {
-    pct = 82;
-    title = "Refining alpha mask…";
+    pct = 86;
+    title = "Refining sub-pixel alpha mask…";
   } else if (key === "compute:encode") {
-    pct = 96;
-    title = "Finalizing cutout…";
+    pct = 97;
+    title = "Finalizing studio cutout…";
   }
 
   els.progressTitle.textContent = title;
@@ -214,6 +268,16 @@ function setProcessingUI(active) {
   els.btnReprocess.disabled = active || !state.originalFile;
 }
 
+let rafRenderId = 0;
+
+function scheduleComposite() {
+  if (rafRenderId) cancelAnimationFrame(rafRenderId);
+  rafRenderId = requestAnimationFrame(() => {
+    rafRenderId = 0;
+    refreshComposite();
+  });
+}
+
 function refreshComposite() {
   if (!state.foregroundBitmap) return;
   const dims = renderComposite(els.resultCanvas, state.foregroundBitmap, state.trimBounds, {
@@ -222,6 +286,7 @@ function refreshComposite() {
     bgGradient: state.bgGradient,
     bgImage: state.bgImage,
     bgFit: state.bgFit,
+    dehaloStrength: state.dehaloStrength,
     featherPx: state.featherPx,
     shadowStrength: state.shadowStrength,
     autoTrim: state.autoTrim,
@@ -231,34 +296,36 @@ function refreshComposite() {
 }
 
 async function runSegmentation(fileOrBlob) {
-  const { removeBackground } = await getBgLib();
-  const config = {
-    publicPath: MODEL_PUBLIC_PATH,
-    model: state.model,
-    device: state.device,
-    progress: (key, current, total) => updateProgress(key, current, total),
-    output: {
-      format: "image/png",
-      quality: 1,
-    },
-  };
-
+  activeProgressListener = updateStageProgress;
   try {
-    return await removeBackground(fileOrBlob, config);
-  } catch (err) {
-    if (state.device === "gpu") {
-      showToast("WebGPU failed on this device; falling back to CPU (WASM).", "info");
-      setDevice("cpu");
-      config.device = "cpu";
-      return await removeBackground(fileOrBlob, config);
+    if (!warmupReady && warmupPromise) {
+      await warmupPromise;
     }
-    throw err;
+    const { removeBackground } = await getBgLib();
+    try {
+      return await removeBackground(
+        fileOrBlob,
+        buildModelConfig(state.device, updateStageProgress)
+      );
+    } catch (err) {
+      if (state.device === "gpu") {
+        state.device = "cpu";
+        updateEnginePill("ready", "High-Precision AI Ready", "WASM");
+        return await removeBackground(
+          fileOrBlob,
+          buildModelConfig("cpu", updateStageProgress)
+        );
+      }
+      throw err;
+    }
+  } finally {
+    activeProgressListener = null;
   }
 }
 
 async function handleImageInput(fileOrBlob, fileName = "image") {
   if (state.isProcessing) {
-    showToast("Wait for the current image to finish processing.", "info");
+    showToast("Please wait for the current cutout to finish.", "info");
     return;
   }
 
@@ -270,7 +337,6 @@ async function handleImageInput(fileOrBlob, fileName = "image") {
   const cleanName = fileName.replace(/\.[^/.]+$/, "") || "image";
   const originalUrl = URL.createObjectURL(fileOrBlob);
 
-  // Switch to editor view immediately
   els.uploadView.classList.add("hidden");
   els.editorView.classList.remove("hidden");
   els.btnNewImage.classList.remove("hidden");
@@ -284,7 +350,6 @@ async function handleImageInput(fileOrBlob, fileName = "image") {
   els.originalImage.src = originalUrl;
   els.processTime.classList.add("hidden");
 
-  // Size preview canvas to match incoming image before inference finishes
   const img = new Image();
   img.onload = () => {
     els.imageDimensions.textContent = `${img.naturalWidth} × ${img.naturalHeight}`;
@@ -298,7 +363,7 @@ async function handleImageInput(fileOrBlob, fileName = "image") {
   img.src = originalUrl;
 
   setProcessingUI(true);
-  updateProgress("fetch:init", 0, 0);
+  updateStageProgress(warmupReady ? "compute:decode" : "fetch:init", 0, 0);
 
   const startedAt = performance.now();
   try {
@@ -327,7 +392,7 @@ async function handleImageInput(fileOrBlob, fileName = "image") {
 
     setViewMode(state.autoTrim ? "result" : "compare");
     refreshComposite();
-    showToast(`Background removed in ${elapsedSec}s`, "success");
+    showToast(`High-precision cutout complete in ${elapsedSec}s`, "success");
   } catch (err) {
     console.error("Background removal failed:", err);
     showToast(`Processing failed: ${err?.message || "Unknown error"}`, "error", 5000);
@@ -389,7 +454,7 @@ function selectHistoryItem(id) {
   refreshComposite();
 }
 
-// Event Listeners: Upload & Drag/Drop
+// Upload & Drag/Drop listeners
 els.dropZone.addEventListener("click", (e) => {
   if (e.target.closest("#btnTrySample")) return;
   els.fileInput.click();
@@ -418,7 +483,7 @@ els.btnTrySample.addEventListener("click", async (e) => {
   try {
     const blob = await createSampleImageBlob();
     await handleImageInput(blob, "studio-camera-sample.png");
-  } catch (err) {
+  } catch {
     showToast("Could not create sample image.", "error");
   }
 });
@@ -446,7 +511,6 @@ els.dropZone.addEventListener("drop", (e) => {
   if (file) handleImageInput(file, file.name);
 });
 
-// Allow dropping directly onto the editor viewport too
 els.stageViewport.addEventListener("dragover", (e) => e.preventDefault());
 els.stageViewport.addEventListener("drop", (e) => {
   e.preventDefault();
@@ -454,7 +518,6 @@ els.stageViewport.addEventListener("drop", (e) => {
   if (file) handleImageInput(file, file.name);
 });
 
-// Clipboard Paste
 document.addEventListener("paste", (e) => {
   const items = e.clipboardData?.items;
   if (!items) return;
@@ -469,48 +532,25 @@ document.addEventListener("paste", (e) => {
   }
 });
 
-// Preload AI Model
-els.btnPreload.addEventListener("click", async () => {
-  els.btnPreload.disabled = true;
-  els.btnPreload.textContent = "Caching model…";
-  try {
-    const { preload } = await getBgLib();
-    await preload({
-      publicPath: MODEL_PUBLIC_PATH,
-      model: state.model,
-      device: state.device,
-    });
-    showToast("AI model downloaded and cached locally.", "success");
-    els.btnPreload.textContent = "Model Ready ✓";
-  } catch (err) {
-    showToast(`Preload failed: ${err?.message || "Network error"}`, "error");
-    els.btnPreload.textContent = "Preload Model";
-  } finally {
-    els.btnPreload.disabled = false;
-  }
-});
-
-// Model & Device sync
-els.modelSelect.addEventListener("change", (e) => setModel(e.target.value));
-els.editorModelSelect.addEventListener("change", (e) => setModel(e.target.value));
-els.deviceSelect.addEventListener("change", (e) => setDevice(e.target.value));
-els.editorDeviceSelect.addEventListener("change", (e) => setDevice(e.target.value));
-
 els.btnReprocess.addEventListener("click", () => {
   if (state.originalFile) {
     handleImageInput(state.originalFile, state.fileName);
   }
 });
 
-// View modes & Checkerboard
+// View modes & stage backdrop switch
 els.viewButtons.forEach((btn) => {
   btn.addEventListener("click", () => setViewMode(btn.dataset.view));
 });
 
-els.btnChecker.addEventListener("click", () => {
-  state.checkerVisible = !state.checkerVisible;
-  els.btnChecker.classList.toggle("active", state.checkerVisible);
-  els.stageViewport.classList.toggle("checker-bg", state.checkerVisible);
+els.stageDots.forEach((dot) => {
+  dot.addEventListener("click", () => {
+    const bg = dot.dataset.stageBg;
+    state.stageBackdrop = bg;
+    els.stageDots.forEach((d) => d.classList.toggle("active", d === dot));
+    els.stageViewport.classList.remove("checker-dark", "checker-light", "matte");
+    els.stageViewport.classList.add(bg);
+  });
 });
 
 // Interactive Before/After Slider
@@ -519,8 +559,7 @@ let draggingSlider = false;
 function updateSliderFromPointer(clientX) {
   const rect = els.compareContainer.getBoundingClientRect();
   if (!rect.width) return;
-  const ratio = Math.min(1, Math.max(0, (clientX - rect.left) / rect.width));
-  state.splitRatio = ratio;
+  state.splitRatio = Math.min(1, Math.max(0, (clientX - rect.left) / rect.width));
   updateCompareVisuals();
 }
 
@@ -584,7 +623,7 @@ els.customColorInput.addEventListener("input", (e) => {
   state.bgColor = e.target.value;
   els.solidSwatches.querySelectorAll(".swatch").forEach((s) => s.classList.remove("active"));
   els.customColorInput.parentElement.classList.add("active");
-  refreshComposite();
+  scheduleComposite();
 });
 
 els.gradientSwatches.addEventListener("click", (e) => {
@@ -622,16 +661,22 @@ els.bgFitSelect.addEventListener("change", (e) => {
 });
 
 // Refinements
+els.dehaloRange.addEventListener("input", (e) => {
+  state.dehaloStrength = parseInt(e.target.value, 10);
+  els.dehaloVal.textContent = `${state.dehaloStrength}%`;
+  scheduleComposite();
+});
+
 els.featherRange.addEventListener("input", (e) => {
   state.featherPx = parseFloat(e.target.value);
   els.featherVal.textContent = `${state.featherPx} px`;
-  refreshComposite();
+  scheduleComposite();
 });
 
 els.shadowRange.addEventListener("input", (e) => {
   state.shadowStrength = parseInt(e.target.value, 10);
   els.shadowVal.textContent = `${state.shadowStrength}%`;
-  refreshComposite();
+  scheduleComposite();
 });
 
 els.autoTrimToggle.addEventListener("change", (e) => {
@@ -643,9 +688,12 @@ els.autoTrimToggle.addEventListener("change", (e) => {
 });
 
 els.btnResetRefinements.addEventListener("click", () => {
+  state.dehaloStrength = 25;
   state.featherPx = 0;
   state.shadowStrength = 0;
   state.autoTrim = false;
+  els.dehaloRange.value = "25";
+  els.dehaloVal.textContent = "25%";
   els.featherRange.value = "0";
   els.featherVal.textContent = "0 px";
   els.shadowRange.value = "0";
@@ -655,10 +703,13 @@ els.btnResetRefinements.addEventListener("click", () => {
 });
 
 // Export Controls
-els.formatSelect.addEventListener("change", (e) => {
-  state.format = e.target.value;
-  els.qualityRow.classList.toggle("hidden", state.format === "image/png");
-  refreshComposite();
+els.formatPills.forEach((pill) => {
+  pill.addEventListener("click", () => {
+    state.format = pill.dataset.format;
+    els.formatPills.forEach((p) => p.classList.toggle("active", p === pill));
+    els.qualityRow.classList.toggle("hidden", state.format === "image/png");
+    refreshComposite();
+  });
 });
 
 els.qualityRange.addEventListener("input", (e) => {
@@ -682,7 +733,7 @@ els.btnDownload.addEventListener("click", async () => {
     a.remove();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
     showToast(`Downloaded ${a.download}`, "success");
-  } catch (err) {
+  } catch {
     showToast("Failed to export image.", "error");
   }
 });
@@ -697,15 +748,10 @@ els.btnCopy.addEventListener("click", async () => {
     const blob = await canvasToBlob(els.resultCanvas, "image/png", 1);
     await navigator.clipboard.write([new ClipboardItem({ "image/png": blob })]);
     showToast("Copied PNG to clipboard.", "success");
-  } catch (err) {
+  } catch {
     showToast("Clipboard permission denied. Use Download instead.", "error");
   }
 });
 
-// Initialize default WebGPU option availability indicator
-if (!("gpu" in navigator)) {
-  [els.deviceSelect, els.editorDeviceSelect].forEach((sel) => {
-    const gpuOpt = sel.querySelector('option[value="gpu"]');
-    if (gpuOpt) gpuOpt.textContent = "WebGPU (Unavailable in this browser)";
-  });
-}
+// Automatically start downloading & warming up the high-precision model on page load
+startAutoWarmup();

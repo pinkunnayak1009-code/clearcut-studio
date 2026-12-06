@@ -1,14 +1,14 @@
 # ClearCut Studio
 
-A privacy-first, client-side AI background removal studio built with vanilla ES modules, HTML5 Canvas, and `@imgly/background-removal`.
+A privacy-first, high-precision AI background removal studio built with vanilla ES modules, HTML5 Canvas, and `@imgly/background-removal`.
 
 ## Features
-- **100% On-Device AI**: Runs neural segmentation locally in your browser via WebAssembly / WebGPU—images never leave your device.
-- **Before / After Comparison Slider**: Interactive split-screen slider plus Result-only and Original-only views.
-- **Studio Background Replacement**: Transparent, Solid Colors (with custom color picker), Gradients, and Custom Photo backgrounds (`cover` / `contain`).
-- **Refinements**: Edge alpha feathering, natural drop shadow, and one-click auto-trim around the subject.
+- **Automatic High-Precision AI**: Automatically downloads and warms up the unquantized full-precision `isnet` model on page load (with WebGPU acceleration when supported and seamless WASM fallback)—zero manual setup required.
+- **100% On-Device Privacy**: All neural segmentation and compositing run inside your browser; images never leave your device.
+- **Precision Refinements**: Sub-pixel **Halo Cleanup** smoothstep alpha decontamination, edge-only feathering, natural studio drop shadows, and one-click auto-trim.
+- **Interactive Stage**: Draggable before/after split comparison slider plus dark/light checkerboard and matte backdrop inspection modes.
+- **Instant Studio Backdrops**: Transparent alpha, curated solids + custom color picker, studio gradients, or custom photo backgrounds (`cover` / `contain`).
 - **Multi-Format Export**: Download as PNG, WebP, or JPEG, or copy PNG directly to clipboard.
-- **Session History**: Quickly switch between processed images in the current session.
 
 ## Local Preview
 Serve the directory with any static HTTP server:

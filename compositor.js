@@ -1,6 +1,6 @@
 /**
- * Canvas compositor for rendering background replacements, edge feathering,
- * drop shadows, and auto-trimming around a transparent foreground cutout.
+ * High-precision Canvas compositor for background replacement,
+ * alpha halo cleanup, edge-only feathering, studio shadows, and auto-trimming.
  */
 
 const GRADIENT_PRESET_MAP = {
@@ -41,9 +41,8 @@ const GRADIENT_PRESET_MAP = {
 
 /**
  * Computes the tight bounding box of non-transparent pixels in an image.
- * Returns { sx, sy, sw, sh } with a small proportional padding.
  */
-export function computeTrimBounds(imageSource, alphaThreshold = 10) {
+export function computeTrimBounds(imageSource, alphaThreshold = 14) {
   const w = imageSource.width;
   const h = imageSource.height;
   const off = document.createElement("canvas");
@@ -134,7 +133,7 @@ function drawBackground(ctx, width, height, options) {
     const dy = (height - drawH) / 2;
 
     if (bgFit === "contain") {
-      ctx.fillStyle = "#0f172a";
+      ctx.fillStyle = "#0b0f19";
       ctx.fillRect(0, 0, width, height);
     }
     ctx.drawImage(bgImage, dx, dy, drawW, drawH);
@@ -142,17 +141,53 @@ function drawBackground(ctx, width, height, options) {
 }
 
 /**
- * Produces a foreground canvas with edge-only alpha feathering while keeping
- * interior subject pixels sharp.
+ * Tightens semi-transparent edge alpha via a smoothstep curve to eliminate
+ * residual background halos while preserving natural hair/fur transitions.
  */
-function buildForegroundLayer(foreground, bounds, featherPx) {
+function applyAlphaCleanup(ctx, width, height, dehaloStrength) {
+  if (!dehaloStrength || dehaloStrength <= 0) return;
+
+  const strength = Math.min(1, Math.max(0, dehaloStrength / 100));
+  const lowCut = strength * 68;
+  const highCut = 255 - strength * 22;
+  const span = Math.max(1, highCut - lowCut);
+
+  // Build 256-entry lookup table for instant O(n) processing
+  const lut = new Uint8ClampedArray(256);
+  for (let a = 0; a < 256; a++) {
+    if (a <= lowCut) {
+      lut[a] = 0;
+    } else if (a >= highCut) {
+      lut[a] = 255;
+    } else {
+      const t = (a - lowCut) / span;
+      lut[a] = Math.round(t * t * (3 - 2 * t) * 255);
+    }
+  }
+
+  const imageData = ctx.getImageData(0, 0, width, height);
+  const { data } = imageData;
+  for (let i = 3; i < data.length; i += 4) {
+    const a = data[i];
+    if (a > 0 && a < 255) {
+      data[i] = lut[a];
+    }
+  }
+  ctx.putImageData(imageData, 0, 0);
+}
+
+/**
+ * Produces a foreground canvas with halo cleanup and edge-only alpha feathering.
+ */
+function buildForegroundLayer(foreground, bounds, dehaloStrength, featherPx) {
   const { sx, sy, sw, sh } = bounds;
   const layer = document.createElement("canvas");
   layer.width = sw;
   layer.height = sh;
-  const ctx = layer.getContext("2d");
+  const ctx = layer.getContext("2d", { willReadFrequently: dehaloStrength > 0 });
 
   ctx.drawImage(foreground, sx, sy, sw, sh, 0, 0, sw, sh);
+  applyAlphaCleanup(ctx, sw, sh, dehaloStrength);
 
   if (featherPx > 0) {
     const mask = document.createElement("canvas");
@@ -160,7 +195,7 @@ function buildForegroundLayer(foreground, bounds, featherPx) {
     mask.height = sh;
     const mCtx = mask.getContext("2d");
     mCtx.filter = `blur(${featherPx}px)`;
-    mCtx.drawImage(foreground, sx, sy, sw, sh, 0, 0, sw, sh);
+    mCtx.drawImage(layer, 0, 0);
 
     ctx.globalCompositeOperation = "destination-in";
     ctx.drawImage(mask, 0, 0);
@@ -174,9 +209,10 @@ function buildForegroundLayer(foreground, bounds, featherPx) {
  * Renders the final composited image onto targetCanvas and returns { width, height }.
  */
 export function renderComposite(targetCanvas, foreground, trimBounds, options) {
-  const bounds = options.autoTrim && trimBounds
-    ? trimBounds
-    : { sx: 0, sy: 0, sw: foreground.width, sh: foreground.height };
+  const bounds =
+    options.autoTrim && trimBounds
+      ? trimBounds
+      : { sx: 0, sy: 0, sw: foreground.width, sh: foreground.height };
 
   const { sw, sh } = bounds;
   targetCanvas.width = sw;
@@ -185,7 +221,6 @@ export function renderComposite(targetCanvas, foreground, trimBounds, options) {
   const ctx = targetCanvas.getContext("2d");
   ctx.clearRect(0, 0, sw, sh);
 
-  // If exporting JPEG without a background, fill white so it doesn't turn black
   if (options.bgType === "transparent" && options.format === "image/jpeg") {
     ctx.fillStyle = "#ffffff";
     ctx.fillRect(0, 0, sw, sh);
@@ -193,13 +228,18 @@ export function renderComposite(targetCanvas, foreground, trimBounds, options) {
     drawBackground(ctx, sw, sh, options);
   }
 
-  const fgLayer = buildForegroundLayer(foreground, bounds, options.featherPx || 0);
+  const fgLayer = buildForegroundLayer(
+    foreground,
+    bounds,
+    options.dehaloStrength ?? 25,
+    options.featherPx || 0
+  );
 
   if (options.shadowStrength > 0) {
     const scaleFactor = Math.max(sw, sh) / 1000;
-    const blur = Math.max(8, Math.round((options.shadowStrength / 100) * 42 * scaleFactor));
-    const offsetY = Math.round((options.shadowStrength / 100) * 18 * scaleFactor);
-    const alpha = Math.min(0.65, (options.shadowStrength / 100) * 0.55);
+    const blur = Math.max(8, Math.round((options.shadowStrength / 100) * 44 * scaleFactor));
+    const offsetY = Math.round((options.shadowStrength / 100) * 20 * scaleFactor);
+    const alpha = Math.min(0.65, (options.shadowStrength / 100) * 0.54);
 
     ctx.save();
     ctx.shadowColor = `rgba(0, 0, 0, ${alpha.toFixed(2)})`;
@@ -215,7 +255,7 @@ export function renderComposite(targetCanvas, foreground, trimBounds, options) {
   return { width: sw, height: sh };
 }
 
-export function canvasToBlob(canvas, format = "image/png", quality = 0.92) {
+export function canvasToBlob(canvas, format = "image/png", quality = 0.94) {
   return new Promise((resolve, reject) => {
     canvas.toBlob(
       (blob) => {
